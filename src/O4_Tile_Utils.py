@@ -4,7 +4,7 @@ import time
 import shutil
 import queue
 import threading
-from collections import defaultdict
+import traceback
 import O4_UI_Utils as UI
 import O4_File_Names as FNAMES
 import O4_Imagery_Utils as IMG
@@ -33,7 +33,6 @@ def download_textures(
 
     progress_lock = threading.Lock()
     progress_state = {"done": 0, "pending": 0}
-    attempts = defaultdict(int)
     interrupted = False
     max_attempts = 3
 
@@ -57,32 +56,31 @@ def download_textures(
             progress_state["pending"] += 1
             _update_progress_locked()
 
-        try:
-            ok = IMG.build_jpeg_ortho(tile, *attrs)
-        except Exception as err:
-            UI.vprint(2, f"Download failed: {err}")
-            ok = 0
+        # Retries happen inline, inside this task: re-queueing a failed item
+        # could race with the main thread sending the "quit" sentinels, and
+        # the item would then never be processed.
+        ok = 0
+        for attempt in range(1, max_attempts + 1):
+            try:
+                ok = IMG.build_jpeg_ortho(tile, *attrs)
+            except Exception as err:
+                UI.vprint(2, f"Download failed: {err}")
+                ok = 0
+            if ok or UI.red_flag:
+                break
+            if attempt < max_attempts:
+                time.sleep(2 * attempt)
 
-        should_retry = False
         with progress_lock:
-            progress_state["pending"] -= 1
             if ok:
                 progress_state["done"] += 1
-                attempts.pop(attrs, None)
-            else:
-                attempt = attempts[attrs] + 1
-                attempts[attrs] = attempt
-                should_retry = attempt < max_attempts and not UI.red_flag
-                if not should_retry:
-                    attempts.pop(attrs, None)
+            elif not UI.red_flag:
+                progress_state["failed"] = progress_state.get("failed", 0) + 1
+            progress_state["pending"] -= 1
             _update_progress_locked()
 
         if ok:
             convert_queue.put((tile, *attrs))
-        elif should_retry:
-            download_queue.put(attrs)
-            with progress_lock:
-                _update_progress_locked()
 
         if UI.red_flag:
             interrupted = True
@@ -114,6 +112,15 @@ def download_textures(
     if interrupted or UI.red_flag:
         UI.vprint(1, "Download process interrupted.")
         return 0
+    if progress_state.get("failed"):
+        UI.vprint(
+            0,
+            "WARNING :",
+            progress_state["failed"],
+            "texture(s) could not be downloaded after",
+            max_attempts,
+            "attempts. Rebuild the tile to retry them.",
+        )
     if progress_state["done"]:
         UI.vprint(1, " *Download of textures completed.")
     return 1
@@ -194,9 +201,16 @@ def build_tile(tile):
     convert_launched = False
     download_workers = max_download_slots
 
-    build_dsf_thread = threading.Thread(
-        target=DSF.build_dsf, args=[tile, download_queue]
-    )
+    dsf_result = {"ok": False}
+
+    def _build_dsf():
+        try:
+            dsf_result["ok"] = bool(DSF.build_dsf(tile, download_queue))
+        except Exception:
+            UI.vprint(0, "ERROR : DSF construction crashed:")
+            UI.vprint(0, traceback.format_exc())
+
+    build_dsf_thread = threading.Thread(target=_build_dsf)
     producer_done_event = threading.Event()
 
     download_thread = threading.Thread(
@@ -246,10 +260,24 @@ def build_tile(tile):
         "Earth nav data",
         FNAMES.long_latlon(tile.lat, tile.lon) + ".dsf",
     )
-    try:
-        os.replace(dsf_file_name + ".tmp", dsf_file_name)
-    except:
-        UI.vprint(0, "ERROR : could not rename DSF file, tile is not active.")
+    if not dsf_result.get("ok"):
+        if not UI.red_flag:
+            UI.vprint(
+                0,
+                "ERROR : DSF construction failed, the tile was not (re)activated.",
+                "Any previous DSF of this tile has been kept.",
+            )
+        if os.path.exists(dsf_file_name + ".tmp"):
+            os.remove(dsf_file_name + ".tmp")
+    else:
+        try:
+            if os.path.exists(dsf_file_name):
+                os.replace(dsf_file_name, dsf_file_name + ".bak")
+            os.replace(dsf_file_name + ".tmp", dsf_file_name)
+        except OSError as e:
+            UI.vprint(
+                0, "ERROR : could not rename DSF file, tile is not active:", e
+            )
     if UI.red_flag:
         UI.exit_message_and_bottom_line()
         return 0
