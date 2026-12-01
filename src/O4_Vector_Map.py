@@ -16,11 +16,37 @@ import O4_Airport_Utils as APT
 good_imagery_list = ()
 
 ################################################################################
+def osm_download_failed():
+    """Stop Step 1 when some OSM data could not be downloaded.
+
+    Going on would silently produce a tile without part of its roads,
+    coastline or water (e.g. a lagoon or lake simply missing). Already
+    downloaded parts are cached, so a new attempt only fetches what failed.
+    """
+    if not OSM.failed_queries:
+        return False
+    UI.vprint(
+        0,
+        "\nERROR: Step 1 stopped because some OSM data could not be downloaded:",
+    )
+    for query in OSM.failed_queries:
+        UI.vprint(0, "   ", query)
+    UI.vprint(
+        0,
+        "The OSM (Overpass) servers are probably overloaded. Please run Step 1",
+        "again later; data that was already downloaded is reused.",
+    )
+    UI.red_flag = True
+    return True
+
+
+################################################################################
 def build_poly_file(tile):
     if UI.is_working:
         return 0
     UI.is_working = 1
     UI.red_flag = 0
+    OSM.failed_queries.clear()
     # in case that was forgotten by the user
     tile.iterate = 0
     # update the lat/lon scaling factor in VECT
@@ -55,8 +81,11 @@ def build_poly_file(tile):
         1, "   Number of edges at this point:", len(vector_map.dico_edges)
     )
 
-    if UI.red_flag:
-        UI.exit_message_and_bottom_line()
+    if osm_download_failed() or UI.red_flag:
+        # (no generic "Process interrupted" when the reason was just printed)
+        UI.exit_message_and_bottom_line(
+            *([""] if OSM.failed_queries else [])
+        )
         return 0
 
     # Roads
@@ -66,8 +95,11 @@ def build_poly_file(tile):
             1, "   Number of edges at this point:", len(vector_map.dico_edges)
         )
 
-    if UI.red_flag:
-        UI.exit_message_and_bottom_line()
+    if osm_download_failed() or UI.red_flag:
+        # (no generic "Process interrupted" when the reason was just printed)
+        UI.exit_message_and_bottom_line(
+            *([""] if OSM.failed_queries else [])
+        )
         return 0
 
     # Sea
@@ -76,8 +108,11 @@ def build_poly_file(tile):
         1, "   Number of edges at this point:", len(vector_map.dico_edges)
     )
 
-    if UI.red_flag:
-        UI.exit_message_and_bottom_line()
+    if osm_download_failed() or UI.red_flag:
+        # (no generic "Process interrupted" when the reason was just printed)
+        UI.exit_message_and_bottom_line(
+            *([""] if OSM.failed_queries else [])
+        )
         return 0
 
     # Water
@@ -86,8 +121,11 @@ def build_poly_file(tile):
         1, "   Number of edges at this point:", len(vector_map.dico_edges)
     )
 
-    if UI.red_flag:
-        UI.exit_message_and_bottom_line()
+    if osm_download_failed() or UI.red_flag:
+        # (no generic "Process interrupted" when the reason was just printed)
+        UI.exit_message_and_bottom_line(
+            *([""] if OSM.failed_queries else [])
+        )
         return 0
 
     # Buildings

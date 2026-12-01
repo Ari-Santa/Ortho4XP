@@ -14,6 +14,11 @@ from O4_Version import version as O4XP_VERSION
 overpass_server_choice = "random"
 max_osm_tentatives = 8
 
+# Queries that could not be downloaded since the last reset. Step 1 resets
+# this list and refuses to go on when it is not empty, rather than silently
+# building a tile with missing roads, coastline or water.
+failed_queries = []
+
 
 def _load_overpass_servers() -> dict:
     """Create dictionary from overpass_servers.txt."""
@@ -443,21 +448,23 @@ def OSM_queries_to_OSM_layer(
         if UI.red_flag:
             return 0
         if not response:
+            failed_queries.append(query)
             UI.logprint(
-                "No valid answer for",
+                "No valid answer for", query, "after", max_osm_tentatives, "tries."
+            )
+            UI.vprint(
+                0,
+                "      ERROR: no valid answer from the OSM servers for",
                 query,
                 "after",
                 max_osm_tentatives,
-                ", skipping it.",
-            )
-            UI.vprint(
-                1,
-                "      No valid answer after",
-                max_osm_tentatives,
-                ", skipping it.",
+                "tries.",
             )
             return 0
-        osm_layer.update_dicosm(response, input_tags, target_tags)
+        if not osm_layer.update_dicosm(response, input_tags, target_tags):
+            failed_queries.append(query)
+            UI.vprint(0, "      ERROR: could not parse the OSM answer for", query)
+            return 0
     if cached_suffix:
         osm_layer.write_to_file(cached_data_filename)
     return 1
@@ -495,19 +502,33 @@ def OSM_query_to_OSM_layer(
         if UI.red_flag:
             return 0
         if not response:
+            failed_queries.append(query)
             UI.lvprint(
-                1,
-                "      No valid answer for",
+                0,
+                "      ERROR: no valid answer from the OSM servers for",
                 query,
                 "after",
                 max_osm_tentatives,
-                ", skipping it.",
+                "tries.",
             )
             return 0
-        osm_layer.update_dicosm(response, input_tags, target_tags)
+        if not osm_layer.update_dicosm(response, input_tags, target_tags):
+            failed_queries.append(query)
+            UI.lvprint(0, "      ERROR: could not parse the OSM answer for", query)
+            return 0
         if cached_file_name:
             osm_layer.write_to_file(cached_file_name)
     return 1
+
+
+def overpass_runtime_error(content: bytes) -> bool:
+    """True if an Overpass answer carries a <remark> (runtime error/timeout).
+
+    Overpass writes the remark at the point where the query failed: near the
+    top when it fails before any output, near the end when it fails while
+    writing. Data can't contain a literal "<remark>" since XML escapes "<".
+    """
+    return b"<remark>" in content[:4096] or b"<remark>" in content[-4096:]
 
 
 def get_overpass_data(query: str, bbox: tuple) -> bytes:
@@ -574,6 +595,15 @@ def get_overpass_data(query: str, bbox: tuple) -> bytes:
                         f"      OSM server {current_key} sent us an error code "
                         f"(data too big ?), new tentative in {wait} sec...",
                     )
+                elif overpass_runtime_error(r.content):
+                    # Overpass reports timeouts / out of memory as a normal
+                    # 200 answer with a <remark>, the data is then truncated
+                    # and must not be used (nor cached).
+                    UI.vprint(
+                        1,
+                        f"      OSM server {current_key} could not complete the "
+                        f"query (runtime error), new tentative in {wait} sec...",
+                    )
                 else:
                     return r.content
             else:
@@ -592,7 +622,8 @@ def get_overpass_data(query: str, bbox: tuple) -> bytes:
             )
         if UI.red_flag:
             return 0
-        time.sleep(wait)
+        if tentative < max_osm_tentatives:
+            time.sleep(wait)
     return 0
 
 

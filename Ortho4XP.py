@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import sys
 import os
+import traceback
 
 Ortho4XP_dir = '..' if getattr(sys, 'frozen', False) else '.'
 
@@ -18,6 +19,7 @@ if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
 sys.path.append(os.path.join(Ortho4XP_dir, 'src'))
 
 import O4_File_Names as FNAMES
+import O4_UI_Utils as UI
 sys.path.append(FNAMES.Provider_dir)
 import O4_Imagery_Utils as IMG
 import O4_Vector_Map as VMAP
@@ -75,10 +77,16 @@ if __name__ == '__main__':
             except:
                 print(cmd_line); sys.exit()
         try:
-            VMAP.build_poly_file(tile)
-            MESH.build_mesh(tile)
-            MASK.build_masks(tile)
-            TILE.build_tile(tile)
-            print("Bon vol!")
-        except:
+            for step in (VMAP.build_poly_file, MESH.build_mesh,
+                         MASK.build_masks, TILE.build_tile):
+                step(tile)
+                if UI.red_flag:
+                    break
+        except Exception:
+            traceback.print_exc()
             print("Crash!")
+            sys.exit(1)
+        if UI.red_flag:
+            print("Build stopped, see the messages above.")
+            sys.exit(1)
+        print("Bon vol!")
