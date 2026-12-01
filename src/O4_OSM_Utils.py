@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import io
 import bz2
@@ -13,6 +14,8 @@ from O4_Version import version as O4XP_VERSION
 # Default overpass_server_choice if not in config
 overpass_server_choice = "random"
 max_osm_tentatives = 8
+# seconds; the server-side [timeout:] of the query is set a bit lower
+overpass_timeout = 180
 
 # Queries that could not be downloaded since the last reset. Step 1 resets
 # this list and refuses to go on when it is not empty, rather than silently
@@ -531,8 +534,61 @@ def overpass_runtime_error(content: bytes) -> bool:
     return b"<remark>" in content[:4096] or b"<remark>" in content[-4096:]
 
 
-def get_overpass_data(query: str, bbox: tuple) -> bytes:
-    """Fetch data from OSM overpass servers."""
+_osm_element_re = re.compile(rb'^\s*<(node|way|relation) id="([^"]+)"')
+
+
+def merge_osm_answers(answers: list) -> bytes:
+    """
+    Merge several Overpass XML answers into one, keeping each node, way and
+    relation once (an object crossing the border of two sub-areas is in both
+    answers), in the order nodes, ways, relations expected by update_dicosm.
+    """
+    header = []
+    seen = set()
+    elements = {b"node": [], b"way": [], b"relation": []}
+    for k, content in enumerate(answers):
+        lines = content.splitlines(keepends=True)
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            match = _osm_element_re.match(line)
+            if match:
+                osm_type = match.group(1)
+                block = [line]
+                if not line.rstrip().endswith(b"/>"):
+                    end_tag = b"</" + osm_type + b">"
+                    while i + 1 < len(lines):
+                        i += 1
+                        block.append(lines[i])
+                        if lines[i].strip() == end_tag:
+                            break
+                key = (osm_type, match.group(2))
+                if key not in seen:
+                    seen.add(key)
+                    elements[osm_type].append(b"".join(block))
+            elif k == 0 and b"</osm>" not in line.lower():
+                header.append(line)  # xml declaration, <osm>, note, meta
+            i += 1
+    return (
+        b"".join(header)
+        + b"".join(elements[b"node"] + elements[b"way"] + elements[b"relation"])
+        + b"</osm>\n"
+    )
+
+
+def get_overpass_data(query: str, bbox: tuple, _depth: int = 0) -> bytes:
+    """
+    Fetch data from OSM overpass servers.
+
+    bbox is (south, west, north, east). Some queries are too heavy for the
+    servers on a full 1x1 degree tile (e.g. way["natural"="water"] in areas
+    with thousands of ponds): they time out on every try. Such a query is
+    tried a few times only, then split into 4 sub-areas (down to 0.25
+    degree) whose answers are merged.
+    """
+    (south, west, north, east) = bbox
+    can_split = (north - south) > 0.3 and _depth < 2
+    tentatives = min(3, max_osm_tentatives) if can_split else max_osm_tentatives
     if not overpass_servers:
         UI.lvprint(1, "No overpass servers configured. Check overpass_servers.txt.")
         return 0
@@ -547,7 +603,7 @@ def get_overpass_data(query: str, bbox: tuple) -> bytes:
     else:
         overpass_query = "".join(x + str(bbox) + ";" for x in query)
 
-    for tentative in range(1, max_osm_tentatives + 1):
+    for tentative in range(1, tentatives + 1):
         if overpass_server_choice == "random":
             if len(server_keys) == 1:
                 current_key = server_keys[0]
@@ -570,14 +626,14 @@ def get_overpass_data(query: str, bbox: tuple) -> bytes:
         UI.vprint(2, f"      Using OSM server {current_key}")
         url = (
             overpass_servers[current_key]
-            + "?data=("
+            + f"?data=[timeout:{overpass_timeout - 10}];("
             + overpass_query
             + ");(._;>>;);out meta;"
         )
         UI.vprint(3, url)
         wait = 2**tentative
         try:
-            r = s.get(url, timeout=60)
+            r = s.get(url, timeout=overpass_timeout)
             if r.status_code == 200:
                 if (
                     b"</osm>" not in r.content[-10:]
@@ -622,8 +678,27 @@ def get_overpass_data(query: str, bbox: tuple) -> bytes:
             )
         if UI.red_flag:
             return 0
-        if tentative < max_osm_tentatives:
+        if tentative < tentatives:
             time.sleep(wait)
+    if can_split and not UI.red_flag:
+        UI.vprint(
+            1,
+            "      Splitting the request into 4 smaller areas.",
+        )
+        mid_lat = (south + north) / 2
+        mid_lon = (west + east) / 2
+        answers = []
+        for sub_bbox in (
+            (south, west, mid_lat, mid_lon),
+            (south, mid_lon, mid_lat, east),
+            (mid_lat, west, north, mid_lon),
+            (mid_lat, mid_lon, north, east),
+        ):
+            answer = get_overpass_data(query, sub_bbox, _depth + 1)
+            if not answer:
+                return 0
+            answers.append(answer)
+        return merge_osm_answers(answers)
     return 0
 
 
