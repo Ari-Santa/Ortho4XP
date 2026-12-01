@@ -253,10 +253,15 @@ def post_process_nodes_altitudes(tile):
         line = f_ele.readline()
         # triangle attributes are powers of 2, except for the dummy attributed
         # which doesn't require post-treatment
-        if line[-2] == "0":
+        # Fast path for the (very common) attribute 0. Checking only
+        # line[-2] == "0" used to also skip attributes such as 10, 20, 40,
+        # 80, 160 that combine several flags.
+        if line.endswith(" 0\n"):
             continue
         (v1, v2, v3, attr) = [int(x) - 1 for x in line.split()[1:5]]
         attr += 1
+        if attr == 0:
+            continue
         if attr >= dico_attributes["INTERP_ALT"]:
             interp_alt_tris.add((v1, v2, v3))
         elif attr & dico_attributes["SEA"]:

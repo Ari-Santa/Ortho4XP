@@ -522,7 +522,10 @@ def read_elevation_from_file(
                 # anyway for uniformity
                 nodata = numpy.float32(nodata)
                 if not info_only:
-                    alt_dem[alt_dem == nodata] = -32768
+                    # nodata is often NaN for float DEMs, and NaN != NaN
+                    alt_dem[
+                        (alt_dem == nodata) | numpy.isnan(alt_dem)
+                    ] = -32768
                 nodata = -32768
             try:
                 epsg = int(ds.GetProjection().split('"')[-2])
@@ -774,7 +777,7 @@ def ensure_elevation(source, lat, lon, verbose=True):
         )
         tid = "n" if lat >= 0 else "s"
         tid = tid + str(abs(lat + 1)).zfill(2)
-        tid = tid + "w" if lon < 0 else "e"
+        tid += "w" if lon < 0 else "e"
         tid = tid + str(abs(lon)).zfill(3)
         url_base = url_base + tid + "/"
         usgs_name = (

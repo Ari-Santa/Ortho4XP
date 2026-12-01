@@ -399,9 +399,25 @@ def extract_elevation_and_bathymetry_data(lat, lon):
     if dsfid == "7z":
         UI.vprint(2, "     The original DSF is a 7z archive, uncompressing...")
         os.replace(tmp_file, tmp_file + ".7z")
-        subprocess.run([OVL.unzip_cmd, "e", f"-o{FNAMES.Tmp_dir}", f"{tmp_file}.7z"], env=UI.subprocess_env())
+        try:
+            res = subprocess.run(
+                [OVL.unzip_cmd, "e", "-y", f"-o{FNAMES.Tmp_dir}", f"{tmp_file}.7z"],
+                env=UI.subprocess_env(),
+            )
+            ok = res.returncode <= 1  # 1 = warnings only
+        except OSError as e:
+            UI.vprint(1, "     7z could not be run:", e)
+            ok = False
         os.remove(tmp_file + '.7z')
+        if not ok or not os.path.exists(tmp_file):
+            UI.exit_message_and_bottom_line(
+                "     ERROR: could not uncompress the Global Scenery DSF with 7z."
+            )
+            return (b"", b"")
     file_len = os.path.getsize(tmp_file)
+    # Some Global Scenery DSFs lack a SMED atom or its NMED sub-atom
+    bDEMN = b""
+    bDEMS = b""
     f = open(tmp_file, "rb")
     # read filetype cookie
     dsfid = f.read(8).decode("ascii")
@@ -1060,9 +1076,10 @@ def build_dsf(tile, download_queue):
         "Earth nav data",
         FNAMES.long_latlon(tile.lat, tile.lon) + ".dsf",
     )
-    
-    if os.path.exists(dsf_file_name):
-        os.replace(dsf_file_name, dsf_file_name + ".bak")
+    # The previous DSF (if any) is kept in place until the new one has been
+    # completely written to dsf_file_name + ".tmp"; the swap happens when the
+    # tile is activated (see O4_Tile_Utils.build_tile). This way a failed or
+    # interrupted build never leaves the tile without a DSF.
 
     # Note: present code should always choose the first branch.
     if bPROP == b"":
@@ -1088,6 +1105,15 @@ def build_dsf(tile, download_queue):
 
     # Transfer DEM and bathymetry raster from Global Scenery tiles
     (bDEMN, bDEMS) = extract_elevation_and_bathymetry_data(tile.lat, tile.lon)
+    if bDEMN == b"":
+        # XP12 expects the raster layers (elevation, seasons, sound, ...) that
+        # come from the Global Scenery tile. The build carries on as before,
+        # but make the problem visible.
+        UI.vprint(
+            0,
+            "   WARNING: no raster data could be taken from the Global Scenery ",
+            "DSF; the tile will lack elevation/season/sound rasters in XP12.",
+        )
 
     # Computation of intermediate and of total length
     size_of_head_atom = 16 + len(bPROP)
@@ -1173,6 +1199,7 @@ def build_dsf(tile, download_queue):
     UI.progress_bar(1, 95)
     if UI.red_flag:
         UI.vprint(1, "DSF construction interrupted.")
+        f.close()
         return 0
 
     # Since we possibly skipped some pools, and since we possibly
@@ -1339,6 +1366,7 @@ def build_dsf(tile, download_queue):
     UI.progress_bar(1, 98)
     if UI.red_flag:
         UI.vprint(1, "DSF construction interrupted.")
+        f.close()
         return 0
 
     f.close()
