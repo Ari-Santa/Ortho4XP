@@ -1,3 +1,4 @@
+import ast
 import io
 import os
 import queue
@@ -93,6 +94,30 @@ extents_dict = {"global": {"dir": None, "code": "global"}}
 color_filters_dict = {"none": []}
 
 ################################################################################
+def parse_fake_headers(value: str) -> dict:
+    """
+    Parse the fake_headers field of a .lay provider file without executing it.
+
+    Provider files are shared between users, so the field is only accepted
+    as a dict literal of strings. The name user_agent_generic may be used as
+    a value, as in the bundled providers.
+    """
+    tree = ast.parse(value.strip(), mode="eval").body
+    if not isinstance(tree, ast.Dict):
+        raise ValueError("fake_headers must be a dict")
+    headers = {}
+    for key, val in zip(tree.keys, tree.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            raise ValueError("fake_headers keys must be strings")
+        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+            headers[key.value] = val.value
+        elif isinstance(val, ast.Name) and val.id == "user_agent_generic":
+            headers[key.value] = user_agent_generic
+        else:
+            raise ValueError("fake_headers values must be strings")
+    return headers
+
+
 def initialize_extents_dict():
     for dir_name in os.listdir(FNAMES.Extent_dir):
         if not os.path.isdir(os.path.join(FNAMES.Extent_dir, dir_name)):
@@ -260,7 +285,7 @@ def initialize_providers_dict():
                     valid_provider = False
                 elif key == "fake_headers":
                     try:
-                        provider[key] = eval(value)
+                        provider[key] = parse_fake_headers(value)
                         if type(provider[key]) is not dict:
                             print(
                                 "Definition of fake headers for provider",
@@ -291,7 +316,9 @@ def initialize_providers_dict():
                             valid_provider = False
                 elif key == "in_GUI":
                     try:
-                        provider["in_GUI"] = eval(value)
+                        provider["in_GUI"] = {"True": True, "False": False}.get(
+                            value.strip(), value
+                        )
                         if not isinstance(provider["in_GUI"], bool):
                             UI.vprint(
                                 0,

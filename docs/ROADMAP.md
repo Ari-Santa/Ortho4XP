@@ -35,14 +35,14 @@ modern (numpy 2.4, Pillow 12, shapely 2.1, pyproj 3.7) and all modules compile o
 
 ## Next, ranked
 
-### Security
-1. Config files (`Ortho4XP.cfg`, tile `.cfg`) are applied with `exec`/`eval` – a shared tile config
-   can run arbitrary code. Replace with `ast.literal_eval` + `setattr` (O4_Config_Utils, O4_GUI_Utils).
-2. Provider `.lay` files `eval()` `fake_headers` / `in_GUI`; `Custom_URL` import path is CWD-relative.
+### Security – done
+1. ~~Config files (`Ortho4XP.cfg`, tile `.cfg`) applied with `exec`/`eval`~~ – values are now parsed
+   with `ast.literal_eval` and set with `setattr` (O4_Config_Utils, O4_GUI_Utils).
+2. ~~Provider `.lay` files `eval()` `fake_headers` / `in_GUI`~~ – parsed as data only.
+   (Still open: `Providers/O4_Custom_URL.py` is Python code by design – only use trusted copies.)
 
 ### Data loss / wrong output
-3. OSM: Overpass "runtime error" remarks are accepted as valid and **cached permanently**; failed
-   `include_roads/sea/water` results are ignored → tiles without coastline/lakes (holes).
+3. ~~OSM: Overpass runtime-error answers cached; failed downloads skipped~~ – done, Step 1 now stops.
 4. Airport download failure leaves `tile.dem = None` → Step 1 crash.
 5. DEM failures silently become a zero-altitude raster (flat mesh); non-4326 DEMs (e.g. UTM
    EPSG:25833) are never reprojected because the EPSG code is parsed from the WKT by string split.

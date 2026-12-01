@@ -1,8 +1,10 @@
 """Ortho4XP configuration window."""
 
 import ast
+import copy
 import logging
 import os
+import re
 from math import ceil
 
 import tkinter as tk
@@ -49,6 +51,75 @@ global_cfg_file = FNAMES.resource_path("Ortho4XP.cfg")
 global_cfg_bak_file = FNAMES.resource_path("Ortho4XP.cfg.bak")
 
 
+# Config files are shared between users (forums, tile packs), so their values
+# are only ever parsed as data (ast.literal_eval), never executed as code.
+def parse_cfg_value(var: str, value):
+    """
+    Convert a config value (normally the text after "=") to the type of var.
+
+    :param str var: config variable name (must be a key of cfg_vars)
+    :param value: value as read from a config file or a GUI field
+    :returns: value converted to cfg_vars[var]["type"]
+    :raises KeyError: unknown variable
+    :raises ValueError, SyntaxError: value is not valid for this variable
+    """
+    var_type = cfg_vars[var]["type"]
+    if isinstance(value, str):
+        value = value.strip()
+    if var_type is bool:
+        if isinstance(value, bool):
+            return value
+        if value in ("True", "False"):
+            return value == "True"
+        parsed = ast.literal_eval(value)
+        if isinstance(parsed, (bool, int)):
+            return bool(parsed)
+        raise ValueError(f"{var}: expected True or False, got {value!r}")
+    if var_type is list:
+        # Some "list" variables also take a single number (e.g. masks_width),
+        # so any Python literal is accepted as is - but only a literal.
+        if not isinstance(value, str):
+            return value
+        return ast.literal_eval(value)
+    return var_type(value)
+
+
+def set_cfg_var(var: str, value) -> None:
+    """Set a config variable, in the module that owns it (see cfg_vars)."""
+    if "module" in cfg_vars[var]:
+        setattr(globals()[cfg_vars[var]["module"]], var, value)
+    else:
+        globals()[var] = value
+
+
+def get_cfg_var(var: str):
+    """Return the current value of a config variable."""
+    if "module" in cfg_vars[var]:
+        return getattr(globals()[cfg_vars[var]["module"]], var)
+    return globals()[var]
+
+
+def set_cfg_var_to_default(var: str) -> None:
+    set_cfg_var(var, copy.deepcopy(cfg_vars[var]["default"]))
+
+
+_legacy_zone_re = re.compile(r"^\s*zone_list\.append\((.*)\)\s*$")
+
+
+def parse_legacy_zone(line: str):
+    """
+    Return the zone of a "zone_list.append(...)" line (config files from
+    version <= 1.20), or None if the line is not of that form.
+    """
+    match = _legacy_zone_re.match(line)
+    if not match:
+        return None
+    zone = ast.literal_eval(match.group(1))
+    if not isinstance(zone, (list, tuple)) or len(zone) != 3:
+        raise ValueError(f"Invalid zone definition: {line!r}")
+    return list(zone)
+
+
 def set_global_variables(var: str, value: str) -> None:
     """
     Set global Python variables for the application.
@@ -62,16 +133,7 @@ def set_global_variables(var: str, value: str) -> None:
         var_without_global = var[len(global_prefix):]
         if var_without_global in cfg_app_vars:
             return
-    target = (
-        cfg_vars[var]["module"] + "." + var
-        if "module" in cfg_vars[var]
-        else "globals()['" + var + "']"
-        )
-    if cfg_vars[var]["type"] in (bool, list):
-        cmd = target + "=" + value
-    else:
-        cmd = target + "=cfg_vars['" + var + "']['type'](value)"
-    exec(cmd)
+    set_cfg_var(var, parse_cfg_value(var, value))
 
 def config_compatibility(value) -> str:
     """
@@ -94,12 +156,7 @@ def config_compatibility(value) -> str:
 # they are defined in a different module and overriden when the config is loaded (below)
 # hence the reason this module is loaded last in O4_GUI_Utils.py
 for var in cfg_vars:
-    target = (
-        cfg_vars[var]["module"] + "." + var
-        if "module" in cfg_vars[var]
-        else var
-    )
-    exec(target + "=cfg_vars['" + var + "']['default']")
+    set_cfg_var_to_default(var)
 
 ################################################################################
 # Update from Global Ortho4XP.cfg
@@ -154,7 +211,7 @@ class Tile:
         self.build_dir = FNAMES.build_dir(lat, lon, custom_build_dir)
         self.dem = None
         for var in list_tile_vars:
-            exec("self." + var + "=" + var)
+            setattr(self, var, globals()[var])
 
     def make_dirs(self):
         if os.path.isdir(self.build_dir):
@@ -213,31 +270,18 @@ class Tile:
                 if line[0] == "#":
                     continue
                 try:
+                    # compatibility with zone_list config files from
+                    # version <= 1.20
+                    zone = parse_legacy_zone(line)
+                    if zone is not None:
+                        self.zone_list.append(zone)
+                        continue
                     (var, value) = line.split("=", 1)
                     # compatibility with config files from version <= 1.20
                     value = config_compatibility(value)
-                    if cfg_vars[var]["type"] in (bool, list):
-                        cmd = "self." + var + "=" + value
-                    else:
-                        cmd = (
-                            "self."
-                            + var
-                            + "=cfg_vars['"
-                            + var
-                            + "']['type'](value)"
-                        )
-                    exec(cmd)
+                    setattr(self, var, parse_cfg_value(var, value))
                 except Exception as e:
-                    # compatibility with zone_list config files from
-                    # version <= 1.20
-                    if "zone_list.append" in line:
-                        try:
-                            exec("self." + line)
-                        except:
-                            pass
-                    else:
-                        UI.vprint(2, e)
-                        pass
+                    UI.vprint(1, "Ignoring invalid config line:", line, "(", e, ")")
             f.close()
             return 1
         except:
@@ -286,7 +330,7 @@ class Tile:
                 if var == "zone_list":
                     f.write(var + "=" + str(tile_zones) + "\n")
                 else:
-                    f.write(var + "=" + str(eval("self." + var)) + "\n")
+                    f.write(var + "=" + str(getattr(self, var)) + "\n")
             f.close()
             return 1
         except Exception as e:
@@ -950,12 +994,7 @@ class Ortho4XP_Config(tk.Toplevel):
     def load_interface_from_variables(self) -> None:
         """Load the configuration interface values for all tabs."""
         for var in list_cfg_vars:
-            target = (
-                cfg_vars[var]["module"] + "." + var
-                if "module" in cfg_vars[var]
-                else "globals()['" + var + "']"
-            )
-            self.v_[var].set(str(eval(target)))
+            self.v_[var].set(str(get_cfg_var(var)))
 
     def reset_tile_cfg(self) -> None:
         """Reset tile settings to global tile settings."""
@@ -1021,26 +1060,25 @@ class Ortho4XP_Config(tk.Toplevel):
         except FileNotFoundError:
             messagebox.showinfo("Not found", "No backup tile configuration found.")
             return
+        zone_list = []  # zones from "zone_list.append(...)" lines (<= 1.20)
 
         for line in f.readlines():
             line = line.strip()
             if not line or line[0] == "#":
                 continue
             try:
+                # compatibility with zone_list config files from version <= 1.20
+                zone = parse_legacy_zone(line)
+                if zone is not None:
+                    zone_list.append(zone)
+                    continue
                 (var, value) = line.split("=", 1)
                 value = config_compatibility(value)
                 self.v_[var].set(value)
             except Exception as e:
-                # compatibility with zone_list config files from version <= 1.20
-                if "zone_list.append" in line:
-                    try:
-                        exec(line)
-                    except Exception as e:
-                        print(e)
-                        pass
-                else:
-                    UI.vprint(2, e)
-                    pass
+                UI.vprint(1, "Ignoring invalid config line:", line, "(", e, ")")
+        if zone_list and not self.v_["zone_list"].get():
+            self.v_["zone_list"].set(str(zone_list))
         # Apply changes to update global variables
         self.apply_changes("tile")
         UI.vprint(0, f"Backup configuration loaded for tile at {lat} {lon}")
@@ -1076,20 +1114,16 @@ class Ortho4XP_Config(tk.Toplevel):
             if line[0] == "#":
                 continue
             try:
+                # compatibility with zone_list config files from version <= 1.20
+                zone = parse_legacy_zone(line)
+                if zone is not None:
+                    zone_list.append(zone)
+                    continue
                 (var, value) = line.split("=", 1)
                 value = config_compatibility(value)
                 self.v_[var].set(value)
             except Exception as e:
-                # compatibility with zone_list config files from version <= 1.20
-                if "zone_list.append" in line:
-                    try:
-                        exec(line)
-                    except Exception as e:
-                        print(e)
-                        pass
-                else:
-                    UI.vprint(2, e)
-                    pass
+                UI.vprint(1, "Ignoring invalid config line:", line, "(", e, ")")
         if not self.v_["zone_list"].get():
             self.v_["zone_list"].set(str(zone_list))
         self.parent.tile_cfg_exists.set(True)
@@ -1288,31 +1322,10 @@ class Ortho4XP_Config(tk.Toplevel):
 
         if tab == "global":
             for var in list_global_tile_vars:
-                target = "globals()['" + var + "']"
                 try:
-                    if cfg_global_tile_vars[var]["type"] in (bool, list):
-                        value = self.v_[var].get()
-                        cmd = target + "=" + value
-                    else:
-                        value = cfg_global_tile_vars[var]["type"](self.v_[var].get())
-                        cmd = (
-                            target
-                            + "=cfg_global_tile_vars['"
-                            + var
-                            + "']['type'](self.v_['"
-                            + var
-                            + "'].get())"
-                        )
-                    exec(cmd)
-                except:
-                    exec(
-                        target
-                        + "=cfg_global_tile_vars['"
-                        + var
-                        + "']['type'](cfg_global_tile_vars['"
-                        + var
-                        + "']['default'])"
-                    )
+                    set_cfg_var(var, parse_cfg_value(var, self.v_[var].get()))
+                except Exception:
+                    set_cfg_var_to_default(var)
                     if tab == "app":
                         self.v_[var].set(str(cfg_global_tile_vars[var]["default"]))
                     errors.append(var)
@@ -1340,39 +1353,9 @@ class Ortho4XP_Config(tk.Toplevel):
                 if var == "zone_list":
                     continue
                 try:
-                    target = (
-                        cfg_vars[var]["module"] + "." + var
-                        if "module" in cfg_vars[var]
-                        else "globals()['" + var + "']"
-                    )
-                    if cfg_vars[var]["type"] in (bool, list):
-                        value = self.v_[var].get()
-                        cmd = target + "=" + value
-                    else:
-                        value = cfg_vars[var]["type"](self.v_[var].get())
-                        cmd = (
-                            target
-                            + "=cfg_vars['"
-                            + var
-                            + "']['type'](self.v_['"
-                            + var
-                            + "'].get())"
-                        )
-                    exec(cmd)
-                except:
-                    target = (
-                        cfg_vars[var]["module"] + "." + var
-                        if "module" in cfg_vars[var]
-                        else "globals()['" + var + "']"
-                    )
-                    exec(
-                        target
-                        + "=cfg_vars['"
-                        + var
-                        + "']['type'](cfg_vars['"
-                        + var
-                        + "']['default'])"
-                    )
+                    set_cfg_var(var, parse_cfg_value(var, self.v_[var].get()))
+                except Exception:
+                    set_cfg_var_to_default(var)
                     if tab == "app":
                         self.v_[var].set(str(cfg_vars[var]["default"]))
                     errors.append(var)

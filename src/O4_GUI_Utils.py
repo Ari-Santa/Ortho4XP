@@ -1,5 +1,6 @@
 import ast
 import logging
+import copy
 import os
 import sys
 import shutil
@@ -456,36 +457,25 @@ class Ortho4XP_GUI(tk.Tk):
                 if not line or line[0] == "#":
                     continue
                 try:
-                    (var, value) = line.split("=")
+                    # compatibility with zone_list config files from version <= 1.20
+                    zone = CFG.parse_legacy_zone(line)
+                    if zone is not None:
+                        if zone not in CFG.zone_list:
+                            CFG.zone_list.append(zone)
+                        continue
+                    (var, value) = line.split("=", 1)
                     value = CFG.config_compatibility(value)
-                    target = (
-                        cfg_vars[var]["module"] + "." + var
-                        if "module" in cfg_vars[var]
-                        else "CFG." + var
-                    )
-                    if cfg_vars[var]["type"] in (bool, list):
-                        cmd = target + "=" + value
-                    else:
-                        cmd = target + "=cfg_vars['" + var + "']['type'](value)"
+                    parsed = CFG.parse_cfg_value(var, value)
                     if var == "zone_list":
                         # Append zones from config to global zone_list but also check if it's a duplicate
-                        for zone in ast.literal_eval(value):
+                        # (and don't override the global zone_list)
+                        for zone in parsed:
                             if zone not in CFG.zone_list:
                                 CFG.zone_list.append(zone)
-                        # Stop the loop here since we don't want to override the global zone_list which cmd will do
                         continue
-                    exec(cmd)
+                    CFG.set_cfg_var(var, parsed)
                 except Exception as e:
-                    # compatibility with zone_list config files from version <= 1.20
-                    if "zone_list.append" in line:
-                        try:
-                            exec(line)
-                        except Exception as e:
-                            print(e)
-                            pass
-                    else:
-                        UI.vprint(2, e)
-                        pass
+                    UI.vprint(1, "Ignoring invalid config line:", line, "(", e, ")")
                 # Update main window GUI values
                 self.default_website.set(CFG.default_website)
                 self.default_zl.set(CFG.default_zl)
@@ -495,14 +485,11 @@ class Ortho4XP_GUI(tk.Tk):
         else:
             for var in list_global_tile_vars:
                 # Set the value of CFG.* from the value of CFG.global_*
-                _var = "CFG." + var.replace(global_prefix, "")
-                # Get the value of CFG.global_*
-                value = eval("CFG." + var)
-                if cfg_global_tile_vars[var]["type"] in (bool, list):
-                    cmd = _var + "=" + str(value)
-                else:
-                    cmd = _var + "=cfg_global_tile_vars['" + var + "']['type'](value)"
-                exec(cmd)
+                _var = var.replace(global_prefix, "")
+                # Get the value of CFG.global_* (copied, so that editing the
+                # tile value never changes the global one)
+                value = getattr(CFG, var)
+                setattr(CFG, _var, copy.deepcopy(value))
             self.tile_cfg_exists.set(False)
         # Update config window tile tab values if it's open
         if self.config_window is not None and self.config_window.winfo_exists():
@@ -519,9 +506,8 @@ class Ortho4XP_GUI(tk.Tk):
         for var in list_tile_vars:
             if var == "default_website" or var == "default_zl":
                 continue
-            target = "CFG." + var
             # Set tile and app config tab values from global variables
-            self.config_window.v_[var].set(str(eval(target)))
+            self.config_window.v_[var].set(str(getattr(CFG, var)))
 
     def update_website(self, *args) -> None:
         """Update global default_website variable from GUI."""
